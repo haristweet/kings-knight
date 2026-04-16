@@ -1,0 +1,1101 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Kings Knight - Prototype</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body { width: 100%; height: 100%; background: #000; overflow: hidden; display: flex; align-items: center; justify-content: center; }
+canvas {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  object-fit: contain;
+  width: 100%;
+  height: 100%;
+  max-width: calc(100vh * 4 / 3);
+  max-height: calc(100vw * 3 / 4);
+}
+</style>
+</head>
+<body>
+<canvas id="c" width="80" height="60"></canvas>
+<script>
+"use strict";
+
+// ===== Constants =====
+const W = 80;
+const H = 60;
+const TILE = 4;
+const COLS = W / TILE;        // 20
+const ROWS = 120;             // map height in tiles
+const PLAYER_SIZE = 3;
+const SHOT_W = 1;
+const SHOT_H = 2;
+const HUD_H = 7;
+const GAME_H = H - HUD_H;     // 53
+const ELEMENTS_NEEDED = 3;
+
+// NES-inspired palette
+const COL_BG        = "#0F0F0F";
+const COL_SKY       = "#3C508C";
+const COL_WALL_DEST = "#B06820";
+const COL_WALL_HARD = "#606060";
+const COL_WALL_LOW  = "#58943A";
+const COL_PLAYER    = "#F8D878";
+const COL_PLAYER_J  = "#F89868";
+const COL_SHOT      = "#FCFCFC";
+const COL_GAMEOVER  = "#F83800";
+const COL_TEXT      = "#FCFCFC";
+const COL_HUD_BG    = "#0F0F23";
+const COL_HP_FULL   = "#F83800";
+const COL_HP_EMPTY  = "#380000";
+const COL_ITEM_POW  = "#F83800";
+const COL_ITEM_SPD  = "#3838FC";
+const COL_ITEM_JMP  = "#00A800";
+const COL_ITEM_LIFE = "#FCFCFC";
+const COL_ITEM_ELEM = "#F8D830";
+const COL_STAIRS    = "#B858F8";
+const COL_BOSS_BODY = "#A80020";
+const COL_BOSS_EYE  = "#FCFCFC";
+const COL_GATE      = "#F8D830";
+const COL_LV_BAR    = "#00A800";
+
+// Stage sky colors (cycle per stage)
+const SKY_COLORS = ["#3C508C","#2C3060","#503040","#283828","#582020","#202058","#483868"];
+
+// Tile types
+const T_EMPTY  = 0;
+const T_DEST   = 1;
+const T_HARD   = 2;
+const T_LOW    = 3;
+const T_BOSS   = 4;
+const T_GATE   = 5;
+const T_STAIRS = 6;
+
+// Item types
+const I_POWER   = 0;
+const I_SPEED   = 1;
+const I_JUMP    = 2;
+const I_LIFE    = 3;
+const I_ELEMENT = 4;
+
+// ===== Canvas =====
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+ctx.imageSmoothingEnabled = false;
+
+// ===== Input =====
+const keys = {};
+document.addEventListener("keydown", e => { keys[e.code] = true; e.preventDefault(); });
+document.addEventListener("keyup",   e => { keys[e.code] = false; });
+
+// ===== Gamepad =====
+// Polled state: updated each frame
+const pad = { ax: 0, ay: 0, shoot: false, jump: false, confirm: false };
+let padConnected = false;
+
+function pollGamepad() {
+  const gamepads = navigator.getGamepads ? navigator.getGamepads() : [];
+  let gp = null;
+  for (let i = 0; i < gamepads.length; i++) {
+    if (gamepads[i]) { gp = gamepads[i]; break; }
+  }
+  if (!gp) { padConnected = false; pad.ax = 0; pad.ay = 0; pad.shoot = false; pad.jump = false; pad.confirm = false; return; }
+  padConnected = true;
+
+  // Left stick (axes 0,1) with deadzone
+  const DZ = 0.25;
+  const rawX = gp.axes[0] || 0;
+  const rawY = gp.axes[1] || 0;
+  pad.ax = Math.abs(rawX) > DZ ? rawX : 0;
+  pad.ay = Math.abs(rawY) > DZ ? rawY : 0;
+
+  // D-pad: buttons 12-15 (up/down/left/right) on standard mapping
+  if (gp.mapping === "standard") {
+    if (gp.buttons[12] && gp.buttons[12].pressed) pad.ay = -1;
+    if (gp.buttons[13] && gp.buttons[13].pressed) pad.ay = 1;
+    if (gp.buttons[14] && gp.buttons[14].pressed) pad.ax = -1;
+    if (gp.buttons[15] && gp.buttons[15].pressed) pad.ax = 1;
+  }
+
+  // Buttons: A/Cross=0 shoot, B/Circle=1 jump, X/Square=2 shoot alt, Y/Triangle=3 jump alt
+  // Start=9 confirm
+  pad.shoot  = (gp.buttons[0] && gp.buttons[0].pressed) || (gp.buttons[2] && gp.buttons[2].pressed);
+  pad.jump   = (gp.buttons[1] && gp.buttons[1].pressed) || (gp.buttons[3] && gp.buttons[3].pressed);
+  // Also shoulder buttons for shoot/jump
+  pad.shoot  = pad.shoot || (gp.buttons[5] && gp.buttons[5].pressed);  // R1
+  pad.jump   = pad.jump  || (gp.buttons[4] && gp.buttons[4].pressed);  // L1
+  pad.confirm = pad.shoot || (gp.buttons[9] && gp.buttons[9].pressed); // Start
+}
+
+// Unified input helpers
+function inputX() {
+  let v = pad.ax;
+  if (keys["ArrowLeft"]  || keys["KeyA"]) v -= 1;
+  if (keys["ArrowRight"] || keys["KeyD"]) v += 1;
+  return Math.max(-1, Math.min(1, v));
+}
+function inputY() {
+  let v = pad.ay;
+  if (keys["ArrowUp"]   || keys["KeyW"]) v -= 1;
+  if (keys["ArrowDown"] || keys["KeyS"]) v += 1;
+  return Math.max(-1, Math.min(1, v));
+}
+function inputShoot()  { return keys["Space"] || keys["KeyZ"] || pad.shoot; }
+function inputJump()   { return keys["ShiftLeft"] || keys["ShiftRight"] || keys["KeyX"] || pad.jump; }
+function inputConfirm(){ return keys["Space"] || keys["KeyZ"] || pad.confirm; }
+
+// ===== Difficulty (quadratic curve) =====
+// diff(s) = 1 + 0.12 * s^2  where s = stageNum (0-based)
+// Returns a multiplier >= 1.0
+function diff(stageNum) { return 1 + 0.12 * stageNum * stageNum; }
+
+// ===== Map Generation =====
+function generateMap(stageNum) {
+  const d = diff(stageNum);
+  const map = [];
+  for (let r = 0; r < ROWS; r++) {
+    map.push(new Uint8Array(COLS));
+  }
+
+  // Bottom 15 rows: starting area
+  for (let r = ROWS - 15; r < ROWS; r++) {
+    map[r][0] = T_HARD;
+    map[r][COLS - 1] = T_HARD;
+  }
+
+  // Row 2: boss gate
+  for (let c = 0; c < COLS; c++) map[2][c] = T_HARD;
+  // Gate opening shrinks with difficulty
+  const gateHalf = Math.max(1, Math.floor(2 / Math.sqrt(d)));
+  const gateCenter = 9;
+  for (let c = gateCenter - gateHalf; c <= gateCenter + gateHalf; c++) {
+    map[2][c] = T_GATE;
+  }
+  // Boss area
+  for (let r = 3; r <= 7; r++) {
+    map[r][0] = T_HARD;
+    map[r][COLS - 1] = T_HARD;
+  }
+  map[5][9] = T_BOSS; map[5][10] = T_BOSS;
+  map[6][9] = T_BOSS; map[6][10] = T_BOSS;
+
+  // Main terrain
+  const hardRate  = Math.min(0.18, 0.06 * d);
+  const destRate  = Math.min(0.35, 0.14 * d);
+  const lowRate   = Math.min(0.12, 0.06 * d);
+  // Gap frequency: every 3 rows at stage 0, every 4-5 at higher stages
+  const gapEvery  = Math.min(6, Math.floor(3 + stageNum * 0.5));
+
+  let stairsPlaced = 0;
+  for (let r = 8; r < ROWS - 15; r++) {
+    map[r][0] = T_HARD;
+    map[r][COLS - 1] = T_HARD;
+
+    for (let c = 1; c < COLS - 1; c++) {
+      const rnd = Math.random();
+      if (rnd < hardRate) {
+        map[r][c] = T_HARD;
+      } else if (rnd < hardRate + destRate) {
+        map[r][c] = T_DEST;
+        if (stairsPlaced < 3 && Math.random() < 0.02 && r > 20 && r < ROWS - 30) {
+          map[r][c] = T_STAIRS;
+          stairsPlaced++;
+        }
+      } else if (rnd < hardRate + destRate + lowRate) {
+        map[r][c] = T_LOW;
+      }
+    }
+
+    // Ensure passable gap
+    if (r % gapEvery === 0) {
+      const gapW = Math.max(2, 3 - Math.floor(stageNum / 3));
+      const gap = 2 + Math.floor(Math.random() * (COLS - 4 - gapW));
+      for (let gc = gap; gc < Math.min(gap + gapW, COLS - 1); gc++) {
+        if (map[r][gc] === T_HARD) map[r][gc] = T_EMPTY;
+      }
+    }
+  }
+  return map;
+}
+
+// ===== Bonus Room =====
+function generateBonusRoom() {
+  const room = [];
+  for (let r = 0; r < 15; r++) {
+    room.push(new Uint8Array(COLS));
+    room[r][0] = T_HARD;
+    room[r][COLS - 1] = T_HARD;
+  }
+  for (let c = 0; c < COLS; c++) { room[0][c] = T_HARD; room[14][c] = T_HARD; }
+  for (let r = 2; r < 13; r++) {
+    for (let c = 2; c < COLS - 2; c++) {
+      if (Math.random() < 0.35) room[r][c] = T_DEST;
+    }
+  }
+  return room;
+}
+
+// ===== Game State =====
+let map, scrollY, player, shots, items, particles;
+let gameOver, gameOverTimer, score, jumpCooldown;
+let frameCount, stageClear, clearType;
+let bossHP, bossMaxHP, bossAlive, bossHitTimer;
+let bossShots;
+let inBonusRoom, bonusMap, bonusTimer, bonusReturnScrollY;
+let stageNum;  // 0-based stage number
+let stats;
+
+function initGame() {
+  stageNum = 0;
+  score = 0;
+  stats = {
+    hp: 3,
+    maxHp: 5,
+    power: 1,
+    speed: 0,
+    jumpDur: 0,
+    elements: 0,
+    level: 1
+  };
+  initStage();
+}
+
+function initStage() {
+  const d = diff(stageNum);
+  map = generateMap(stageNum);
+  scrollY = 0;
+  player = {
+    x: W / 2 - PLAYER_SIZE / 2,
+    y: GAME_H - 10,
+    vx: 0, vy: 0,
+    jumping: false,
+    jumpTimer: 0,
+    shootTimer: 0,
+    invTimer: 0
+  };
+  shots = [];
+  items = [];
+  particles = [];
+  bossShots = [];
+  gameOver = false;
+  gameOverTimer = 0;
+  stageClear = false;
+  clearType = "";
+  jumpCooldown = 0;
+  frameCount = 0;
+  bossMaxHP = Math.floor(20 * d);
+  bossHP = bossMaxHP;
+  bossAlive = true;
+  bossHitTimer = 0;
+  inBonusRoom = false;
+  bonusMap = null;
+  bonusTimer = 0;
+  bonusReturnScrollY = 0;
+
+  // Reset elements for this stage (need to collect fresh)
+  stats.elements = 0;
+}
+
+function advanceStage() {
+  stageNum++;
+  // Small HP reward for clearing
+  stats.hp = Math.min(stats.maxHp, stats.hp + 1);
+  initStage();
+}
+
+initGame();
+
+// ===== Derived stats =====
+function getAccel()      { return 0.18 + stats.speed * 0.03; }
+function getFriction()   { return 0.88 - stats.speed * 0.015; }
+function getMaxSpeed()   { return 0.9 + stats.speed * 0.1; }
+function getJumpDur()    { return 30 + stats.jumpDur * 12; }
+function getShootDelay() { return Math.max(3, 6 - stats.power); }
+function getScrollSpeed(){
+  if (inBonusRoom) return 0;
+  // Quadratic increase: base 0.16, scaled by sqrt of diff to keep it playable
+  return 0.16 * Math.sqrt(diff(stageNum));
+}
+function getBossFireRate() {
+  // Frames between boss volleys: 40 at stage 0, decreasing
+  return Math.max(12, Math.floor(40 / diff(stageNum)));
+}
+
+// ===== Helpers =====
+function currentMap() { return inBonusRoom ? bonusMap : map; }
+function currentRows() { return inBonusRoom ? 15 : ROWS; }
+function skyColor() { return SKY_COLORS[stageNum % SKY_COLORS.length]; }
+
+function tileAt(worldX, worldY) {
+  const m = currentMap();
+  const rows = currentRows();
+  const col = Math.floor(worldX / TILE);
+  const row = Math.floor(worldY / TILE);
+  if (col < 0 || col >= COLS || row < 0 || row >= rows) return T_HARD;
+  return m[row][col];
+}
+
+function setTile(worldX, worldY, val) {
+  const m = currentMap();
+  const rows = currentRows();
+  const col = Math.floor(worldX / TILE);
+  const row = Math.floor(worldY / TILE);
+  if (col < 0 || col >= COLS || row < 0 || row >= rows) return;
+  m[row][col] = val;
+}
+
+function isSolid(worldX, worldY, isJumping) {
+  const t = tileAt(worldX, worldY);
+  if (t === T_EMPTY || t === T_GATE) return false;
+  if (t === T_LOW && isJumping) return false;
+  return true;
+}
+
+function worldToScreen(worldY) {
+  if (inBonusRoom) return worldY;
+  return worldY - (ROWS * TILE - GAME_H - scrollY);
+}
+
+function screenToWorld(screenY) {
+  if (inBonusRoom) return screenY;
+  return screenY + (ROWS * TILE - GAME_H - scrollY);
+}
+
+// ===== Item spawning =====
+function spawnItem(screenX, screenY, tileType) {
+  if (tileType === T_STAIRS) return "stairs";
+
+  const dropChance = inBonusRoom ? 0.65 : 0.25;
+  if (Math.random() > dropChance) return null;
+
+  let rnd = Math.random();
+  let type;
+  if (rnd < 0.05)      type = I_ELEMENT;
+  else if (rnd < 0.20) type = I_LIFE;
+  else if (rnd < 0.45) type = I_POWER;
+  else if (rnd < 0.70) type = I_SPEED;
+  else                  type = I_JUMP;
+
+  items.push({ x: screenX, y: screenY, type, life: 300, vy: 0.15 });
+  return null;
+}
+
+function collectItem(item) {
+  let msg = "";
+  switch (item.type) {
+    case I_POWER:
+      if (stats.power < 4) { stats.power++; msg = "POW UP"; }
+      else { score += 50; msg = "+50"; }
+      break;
+    case I_SPEED:
+      if (stats.speed < 4) { stats.speed++; msg = "SPD UP"; }
+      else { score += 50; msg = "+50"; }
+      break;
+    case I_JUMP:
+      if (stats.jumpDur < 3) { stats.jumpDur++; msg = "JMP UP"; }
+      else { score += 50; msg = "+50"; }
+      break;
+    case I_LIFE:
+      if (stats.hp < stats.maxHp) { stats.hp++; msg = "HP UP"; }
+      else { score += 100; msg = "+100"; }
+      break;
+    case I_ELEMENT:
+      stats.elements++;
+      score += 200;
+      msg = "ELEMENT";
+      stats.level++;
+      break;
+  }
+  for (let i = 0; i < 6; i++) {
+    particles.push({
+      x: item.x, y: item.y,
+      vx: (Math.random() - 0.5), vy: (Math.random() - 0.5),
+      life: 8 + Math.random() * 8, col: COL_TEXT
+    });
+  }
+  if (msg) {
+    particles.push({
+      x: item.x - msg.length * 2, y: item.y - 3,
+      vx: 0, vy: -0.3, life: 40, col: COL_TEXT, text: msg
+    });
+  }
+}
+
+// ===== Bonus Room =====
+function enterBonusRoom() {
+  inBonusRoom = true;
+  bonusMap = generateBonusRoom();
+  bonusTimer = 600;
+  bonusReturnScrollY = scrollY;
+  player.x = W / 2 - PLAYER_SIZE / 2;
+  player.y = GAME_H / 2;
+  player.vx = 0; player.vy = 0;
+  items = []; shots = [];
+  for (let i = 0; i < 20; i++) {
+    particles.push({
+      x: W / 2 + (Math.random() - 0.5) * 30,
+      y: GAME_H / 2 + (Math.random() - 0.5) * 20,
+      vx: (Math.random() - 0.5) * 2, vy: (Math.random() - 0.5) * 2,
+      life: 15 + Math.random() * 15, col: COL_STAIRS
+    });
+  }
+}
+
+function exitBonusRoom() {
+  inBonusRoom = false;
+  bonusMap = null;
+  scrollY = bonusReturnScrollY;
+  player.x = W / 2 - PLAYER_SIZE / 2;
+  player.y = GAME_H / 2;
+  player.vx = 0; player.vy = 0;
+  items = []; shots = [];
+}
+
+// ===== Damage / Game Over =====
+function damagePlayer() {
+  if (player.invTimer > 0) return;
+  stats.hp--;
+  player.invTimer = 60;
+  if (stats.hp <= 0) { triggerGameOver(); return; }
+  for (let i = 0; i < 8; i++) {
+    particles.push({
+      x: player.x + PLAYER_SIZE / 2, y: player.y + PLAYER_SIZE / 2,
+      vx: (Math.random() - 0.5) * 1.2, vy: (Math.random() - 0.5) * 1.2,
+      life: 12 + Math.random() * 10, col: COL_GAMEOVER
+    });
+  }
+}
+
+function triggerGameOver() {
+  gameOver = true;
+  gameOverTimer = 0;
+  for (let i = 0; i < 12; i++) {
+    particles.push({
+      x: player.x + PLAYER_SIZE / 2, y: player.y + PLAYER_SIZE / 2,
+      vx: (Math.random() - 0.5) * 1.5, vy: (Math.random() - 0.5) * 1.5,
+      life: 20 + Math.random() * 20,
+      col: i % 2 === 0 ? COL_PLAYER : COL_GAMEOVER
+    });
+  }
+}
+
+// ===== Boss logic =====
+function updateBoss() {
+  if (!bossAlive) return;
+  if (bossHitTimer > 0) bossHitTimer--;
+
+  const bossSY = worldToScreen(5 * TILE);
+  if (bossSY < -20 || bossSY > GAME_H + 20) return;
+
+  const fireRate = getBossFireRate();
+  if (frameCount % fireRate === 0) {
+    const bx = 9 * TILE + TILE;
+    const by = bossSY + TILE;
+    const d = diff(stageNum);
+    const shotSpd = Math.min(1.0, 0.5 * Math.sqrt(d));
+    bossShots.push({ x: bx, y: by, vx: (Math.random() - 0.5) * 0.6, vy: shotSpd });
+    bossShots.push({ x: bx, y: by, vx: -0.3, vy: shotSpd * 0.8 });
+    bossShots.push({ x: bx, y: by, vx: 0.3,  vy: shotSpd * 0.8 });
+    // Extra shots at higher stages
+    if (stageNum >= 2) {
+      bossShots.push({ x: bx, y: by, vx: -0.5, vy: shotSpd * 0.6 });
+      bossShots.push({ x: bx, y: by, vx: 0.5,  vy: shotSpd * 0.6 });
+    }
+    if (stageNum >= 4) {
+      // Aimed shot toward player
+      const dx = (player.x + PLAYER_SIZE / 2) - bx;
+      const dy = (player.y + PLAYER_SIZE / 2) - by;
+      const len = Math.sqrt(dx * dx + dy * dy) || 1;
+      bossShots.push({ x: bx, y: by, vx: dx / len * shotSpd, vy: dy / len * shotSpd });
+    }
+  }
+}
+
+// ===== Update =====
+function update() {
+  frameCount++;
+  pollGamepad();
+
+  // --- Stage clear state ---
+  if (stageClear) {
+    gameOverTimer++;
+    updateParticles();
+    if (gameOverTimer > 180 && inputConfirm()) {
+      if (clearType === "GOOD") {
+        advanceStage();
+      } else {
+        // BAD END: replay same stage, keep stats except elements
+        initStage();
+      }
+    }
+    return;
+  }
+
+  // --- Game over state ---
+  if (gameOver) {
+    gameOverTimer++;
+    updateParticles();
+    if (gameOverTimer > 120 && inputConfirm()) {
+      initGame();
+    }
+    return;
+  }
+
+  // --- Bonus room timer ---
+  if (inBonusRoom) {
+    bonusTimer--;
+    if (bonusTimer <= 0) { exitBonusRoom(); return; }
+  }
+
+  // --- Input ---
+  let ax = inputX(), ay = inputY();
+  if (ax !== 0 && ay !== 0) { ax *= 0.707; ay *= 0.707; }
+
+  const accel = getAccel();
+  const friction = getFriction();
+  const maxSpd = getMaxSpeed();
+
+  player.vx += ax * accel;
+  player.vy += ay * accel;
+  if (ax === 0) player.vx *= friction;
+  if (ay === 0) player.vy *= friction;
+  player.vx = Math.max(-maxSpd, Math.min(maxSpd, player.vx));
+  player.vy = Math.max(-maxSpd, Math.min(maxSpd, player.vy));
+  if (Math.abs(player.vx) < 0.01) player.vx = 0;
+  if (Math.abs(player.vy) < 0.01) player.vy = 0;
+
+  if (player.invTimer > 0) player.invTimer--;
+
+  // --- Jump ---
+  if (jumpCooldown > 0) jumpCooldown--;
+  const jumpDur = getJumpDur();
+  if (inputJump() && !player.jumping && jumpCooldown <= 0) {
+    player.jumping = true;
+    player.jumpTimer = jumpDur;
+    jumpCooldown = 15 + jumpDur;
+  }
+  if (player.jumping) {
+    player.jumpTimer--;
+    if (player.jumpTimer <= 0) player.jumping = false;
+  }
+
+  // --- Move with collision ---
+  const newX = player.x + player.vx;
+  const newY = player.y + player.vy;
+
+  let canMoveX = true;
+  for (let py = 0; py < PLAYER_SIZE && canMoveX; py++) {
+    for (let px = 0; px < PLAYER_SIZE; px++) {
+      if (isSolid(newX + px, screenToWorld(player.y) + py, player.jumping)) {
+        canMoveX = false; break;
+      }
+    }
+  }
+  if (canMoveX) player.x = newX; else player.vx = 0;
+
+  let canMoveY = true;
+  for (let py = 0; py < PLAYER_SIZE && canMoveY; py++) {
+    for (let px = 0; px < PLAYER_SIZE; px++) {
+      if (isSolid(player.x + px, screenToWorld(newY) + py, player.jumping)) {
+        canMoveY = false; break;
+      }
+    }
+  }
+  if (canMoveY) player.y = newY; else player.vy = 0;
+
+  player.x = Math.max(0, Math.min(W - PLAYER_SIZE, player.x));
+  player.y = Math.max(0, Math.min(GAME_H - PLAYER_SIZE, player.y));
+
+  // --- Forced scroll ---
+  scrollY += getScrollSpeed();
+
+  // --- Crush detection ---
+  if (!inBonusRoom) {
+    for (let py = 0; py < PLAYER_SIZE; py++) {
+      for (let px = 0; px < PLAYER_SIZE; px++) {
+        const wy = screenToWorld(player.y + py);
+        const wx = player.x + px;
+        const t = tileAt(wx, wy);
+        if (t !== T_EMPTY && t !== T_GATE && !(t === T_LOW && player.jumping)) {
+          damagePlayer();
+          if (gameOver) return;
+          player.vy = -0.5;
+          player.y = Math.max(0, player.y - 2);
+          break;
+        }
+      }
+      if (gameOver) return;
+    }
+  }
+
+  // --- Gate / Stage clear ---
+  if (!inBonusRoom) {
+    for (let py = 0; py < PLAYER_SIZE; py++) {
+      for (let px = 0; px < PLAYER_SIZE; px++) {
+        if (tileAt(player.x + px, screenToWorld(player.y + py)) === T_GATE) {
+          stageClear = true;
+          gameOverTimer = 0;
+          clearType = stats.elements >= ELEMENTS_NEEDED ? "GOOD" : "BAD";
+          return;
+        }
+      }
+    }
+  }
+
+  // --- Shooting ---
+  player.shootTimer--;
+  if (inputShoot() && player.shootTimer <= 0) {
+    const cx = player.x + PLAYER_SIZE / 2 - SHOT_W / 2;
+    shots.push({ x: cx, y: player.y, vy: -1.5, vx: 0 });
+    if (stats.power >= 2) {
+      shots.push({ x: cx - 2, y: player.y + 1, vy: -1.4, vx: -0.15 });
+      shots.push({ x: cx + 2, y: player.y + 1, vy: -1.4, vx: 0.15 });
+    }
+    if (stats.power >= 3) {
+      shots.push({ x: cx, y: player.y, vy: -1.7, vx: 0 });
+    }
+    if (stats.power >= 4) {
+      shots.push({ x: cx - 1, y: player.y - 1, vy: -1.3, vx: -0.3 });
+      shots.push({ x: cx + 1, y: player.y - 1, vy: -1.3, vx: 0.3 });
+    }
+    player.shootTimer = getShootDelay();
+  }
+
+  // --- Update shots ---
+  for (let i = shots.length - 1; i >= 0; i--) {
+    const s = shots[i];
+    s.x += (s.vx || 0);
+    s.y += s.vy;
+    if (s.y < -2 || s.x < 0 || s.x > W) { shots.splice(i, 1); continue; }
+
+    const wx = s.x + SHOT_W / 2;
+    const wy = screenToWorld(s.y);
+    const t = tileAt(wx, wy);
+
+    if (t === T_DEST || t === T_LOW || t === T_STAIRS) {
+      setTile(wx, wy, T_EMPTY);
+      shots.splice(i, 1);
+      score += (t === T_DEST) ? 10 : 5;
+
+      const tc = Math.floor(wx / TILE) * TILE;
+      const tr = Math.floor(wy / TILE) * TILE;
+      const screenTR = worldToScreen(tr);
+
+      for (let p = 0; p < 4; p++) {
+        particles.push({
+          x: tc + Math.random() * TILE, y: screenTR + Math.random() * TILE,
+          vx: (Math.random() - 0.5) * 0.8, vy: (Math.random() - 0.5) * 0.8,
+          life: 10 + Math.random() * 10,
+          col: t === T_STAIRS ? COL_STAIRS : (t === T_DEST ? COL_WALL_DEST : COL_WALL_LOW)
+        });
+      }
+
+      const result = spawnItem(tc + TILE / 2, screenTR + TILE / 2, t);
+      if (result === "stairs") {
+        for (let p = 0; p < 10; p++) {
+          particles.push({
+            x: tc + TILE / 2, y: screenTR + TILE / 2,
+            vx: (Math.random() - 0.5) * 1.5, vy: (Math.random() - 0.5) * 1.5,
+            life: 20 + Math.random() * 15, col: COL_STAIRS
+          });
+        }
+        items.push({ x: tc + TILE / 2, y: screenTR + TILE / 2, type: -1, life: 999, vy: 0 });
+      }
+
+    } else if (t === T_HARD) {
+      shots.splice(i, 1);
+      particles.push({ x: wx, y: worldToScreen(wy), vx: 0, vy: 0, life: 5, col: COL_TEXT });
+
+    } else if (t === T_BOSS && bossAlive) {
+      shots.splice(i, 1);
+      bossHP--;
+      bossHitTimer = 4;
+      if (bossHP <= 0) {
+        bossAlive = false;
+        score += 500 * diff(stageNum);
+        for (let p = 0; p < 30; p++) {
+          particles.push({
+            x: 9 * TILE + TILE * Math.random() * 2,
+            y: worldToScreen(5 * TILE) + TILE * Math.random() * 2,
+            vx: (Math.random() - 0.5) * 2, vy: (Math.random() - 0.5) * 2,
+            life: 20 + Math.random() * 30,
+            col: [COL_GAMEOVER, COL_PLAYER, COL_TEXT, COL_ITEM_ELEM][p % 4]
+          });
+        }
+        for (let r = 5; r <= 6; r++) {
+          for (let c = 9; c <= 10; c++) map[r][c] = T_EMPTY;
+        }
+      }
+      particles.push({ x: wx, y: worldToScreen(wy), vx: 0, vy: 0, life: 4, col: COL_TEXT });
+    }
+  }
+
+  // --- Boss ---
+  updateBoss();
+
+  for (let i = bossShots.length - 1; i >= 0; i--) {
+    const bs = bossShots[i];
+    bs.x += bs.vx; bs.y += bs.vy;
+    if (bs.y > GAME_H + 5 || bs.x < 0 || bs.x > W) { bossShots.splice(i, 1); continue; }
+    if (bs.x >= player.x && bs.x <= player.x + PLAYER_SIZE &&
+        bs.y >= player.y && bs.y <= player.y + PLAYER_SIZE) {
+      damagePlayer();
+      bossShots.splice(i, 1);
+    }
+  }
+
+  // --- Items ---
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    it.y += it.vy;
+    it.life--;
+    if (it.life <= 0 || it.y > GAME_H + 5) { items.splice(i, 1); continue; }
+
+    const dx = it.x - (player.x + PLAYER_SIZE / 2);
+    const dy = it.y - (player.y + PLAYER_SIZE / 2);
+    if (Math.abs(dx) < 3 && Math.abs(dy) < 3) {
+      if (it.type === -1) { items.splice(i, 1); enterBonusRoom(); return; }
+      collectItem(it);
+      items.splice(i, 1);
+    }
+  }
+
+  updateParticles();
+  score += 0.02;
+}
+
+function updateParticles() {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx; p.y += p.vy;
+    p.life--;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+}
+
+// ===== Render =====
+function render() {
+  ctx.fillStyle = inBonusRoom ? "#1C0830" : skyColor();
+  ctx.fillRect(0, 0, W, GAME_H);
+
+  // Draw tiles
+  const m = currentMap();
+  let startRow, endRow;
+  if (inBonusRoom) { startRow = 0; endRow = 15; }
+  else {
+    const worldTop = ROWS * TILE - GAME_H - scrollY;
+    startRow = Math.max(0, Math.floor(worldTop / TILE));
+    endRow = Math.min(ROWS, Math.ceil((worldTop + GAME_H) / TILE) + 1);
+  }
+
+  for (let r = startRow; r < endRow; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const t = m[r][c];
+      if (t === T_EMPTY) continue;
+      const sx = c * TILE;
+      const sy = worldToScreen(r * TILE);
+      if (sy > GAME_H || sy + TILE < 0) continue;
+
+      if (t === T_DEST || t === T_STAIRS) {
+        ctx.fillStyle = COL_WALL_DEST;
+        ctx.fillRect(sx, sy, TILE, TILE);
+        ctx.fillStyle = "#985818";
+        ctx.fillRect(sx, sy + 1, TILE, 1);
+        ctx.fillRect(sx + 2, sy + 3, 1, 1);
+        if (t === T_STAIRS && frameCount % 60 < 10) {
+          ctx.fillStyle = COL_STAIRS;
+          ctx.fillRect(sx + 1, sy + 2, 1, 1);
+        }
+      } else if (t === T_HARD) {
+        ctx.fillStyle = COL_WALL_HARD;
+        ctx.fillRect(sx, sy, TILE, TILE);
+        ctx.fillStyle = "#787878";
+        ctx.fillRect(sx + 1, sy + 1, TILE - 2, TILE - 2);
+      } else if (t === T_LOW) {
+        ctx.fillStyle = COL_WALL_LOW;
+        ctx.fillRect(sx, sy + 1, TILE, TILE - 1);
+        ctx.fillStyle = "#78B858";
+        ctx.fillRect(sx, sy + 1, TILE, 1);
+      } else if (t === T_BOSS && bossAlive) {
+        ctx.fillStyle = bossHitTimer > 0 ? COL_TEXT : COL_BOSS_BODY;
+        ctx.fillRect(sx, sy, TILE, TILE);
+        if (r === 5 && c === 9) { ctx.fillStyle = COL_BOSS_EYE; ctx.fillRect(sx + 1, sy + 1, 1, 1); }
+        if (r === 5 && c === 10) { ctx.fillStyle = COL_BOSS_EYE; ctx.fillRect(sx + 2, sy + 1, 1, 1); }
+        if (r === 6) { ctx.fillStyle = "#400010"; ctx.fillRect(sx + 1, sy + 1, TILE - 2, 1); }
+      } else if (t === T_GATE) {
+        const pulse = Math.sin(frameCount * 0.1) * 0.3 + 0.7;
+        ctx.fillStyle = `rgba(248,216,48,${pulse})`;
+        ctx.fillRect(sx, sy, TILE, TILE);
+        if (frameCount % 8 < 4) { ctx.fillStyle = COL_TEXT; ctx.fillRect(sx + 1, sy + 1, 2, 2); }
+      }
+    }
+  }
+
+  // Boss HP bar
+  if (bossAlive && !inBonusRoom) {
+    const bossSY = worldToScreen(4 * TILE);
+    if (bossSY > -10 && bossSY < GAME_H) {
+      const barW = 16; const barX = 9 * TILE - 1; const barY = bossSY - 3;
+      ctx.fillStyle = "#200000";
+      ctx.fillRect(barX, barY, barW, 2);
+      ctx.fillStyle = COL_GAMEOVER;
+      ctx.fillRect(barX, barY, Math.ceil(barW * bossHP / bossMaxHP), 2);
+    }
+  }
+
+  // Boss shots
+  ctx.fillStyle = COL_GAMEOVER;
+  for (const bs of bossShots) ctx.fillRect(Math.round(bs.x), Math.round(bs.y), 1, 1);
+
+  // Items
+  for (const it of items) {
+    const ix = Math.round(it.x), iy = Math.round(it.y);
+    if (it.type === -1) {
+      if (frameCount % 10 < 7) {
+        ctx.fillStyle = COL_STAIRS;
+        ctx.fillRect(ix - 1, iy - 1, 3, 3);
+        ctx.fillStyle = "#D088F8";
+        ctx.fillRect(ix, iy, 1, 1);
+      }
+      continue;
+    }
+    if (it.life < 60 && frameCount % 6 < 3) continue;
+    switch (it.type) {
+      case I_POWER:
+        ctx.fillStyle = COL_ITEM_POW; ctx.fillRect(ix, iy, 2, 2);
+        ctx.fillStyle = "#F87858"; ctx.fillRect(ix, iy, 1, 1); break;
+      case I_SPEED:
+        ctx.fillStyle = COL_ITEM_SPD; ctx.fillRect(ix, iy, 2, 2);
+        ctx.fillStyle = "#7878FC"; ctx.fillRect(ix + 1, iy, 1, 1); break;
+      case I_JUMP:
+        ctx.fillStyle = COL_ITEM_JMP; ctx.fillRect(ix, iy, 2, 2);
+        ctx.fillStyle = "#58D858"; ctx.fillRect(ix, iy + 1, 1, 1); break;
+      case I_LIFE:
+        ctx.fillStyle = COL_ITEM_LIFE; ctx.fillRect(ix, iy, 2, 2); break;
+      case I_ELEMENT:
+        ctx.fillStyle = frameCount % 8 < 4 ? COL_ITEM_ELEM : COL_TEXT;
+        ctx.fillRect(ix - 1, iy - 1, 3, 3);
+        ctx.fillStyle = "#F8A800"; ctx.fillRect(ix, iy, 1, 1); break;
+    }
+  }
+
+  // Shots
+  ctx.fillStyle = COL_SHOT;
+  for (const s of shots) ctx.fillRect(Math.round(s.x), Math.round(s.y), SHOT_W, SHOT_H);
+
+  // Particles
+  for (const p of particles) {
+    if (p.text) { drawText(p.text, Math.round(p.x), Math.round(p.y), p.col); continue; }
+    ctx.fillStyle = p.col;
+    ctx.fillRect(Math.round(p.x), Math.round(p.y), 1, 1);
+  }
+
+  // Player
+  if (!gameOver) {
+    const px = Math.round(player.x), py = Math.round(player.y);
+    if (player.invTimer > 0 && frameCount % 4 < 2) { /* blink */ }
+    else {
+      if (player.jumping) {
+        ctx.fillStyle = "#00000044";
+        ctx.fillRect(px, py + 1, PLAYER_SIZE, PLAYER_SIZE);
+        ctx.fillStyle = COL_PLAYER_J;
+        ctx.fillRect(px, py - 1, PLAYER_SIZE, PLAYER_SIZE);
+      } else {
+        ctx.fillStyle = COL_PLAYER;
+        ctx.fillRect(px, py, PLAYER_SIZE, PLAYER_SIZE);
+      }
+      const ey = py + (player.jumping ? -1 : 0);
+      ctx.fillStyle = "#000";
+      ctx.fillRect(px, ey, 1, 1);
+      ctx.fillRect(px + 2, ey, 1, 1);
+    }
+  }
+
+  // ===== HUD =====
+  renderHUD();
+
+  // ===== Overlays =====
+  if (inBonusRoom) {
+    const tl = bonusTimer / 600;
+    ctx.fillStyle = "#200040"; ctx.fillRect(1, 1, 20, 2);
+    ctx.fillStyle = COL_STAIRS; ctx.fillRect(1, 1, Math.ceil(20 * tl), 2);
+    drawText("BONUS", W / 2 - 10, 1, frameCount % 20 < 10 ? COL_STAIRS : COL_TEXT);
+  }
+
+  if (gameOver) {
+    ctx.fillStyle = "rgba(0,0,0,0.5)";
+    ctx.fillRect(0, 0, W, GAME_H);
+    drawText("GAME OVER", W / 2 - 18, GAME_H / 2 - 6, COL_GAMEOVER);
+    drawText(String(Math.floor(score)).padStart(6, "0"), W / 2 - 12, GAME_H / 2 + 2, COL_TEXT);
+    if (gameOverTimer > 60) {
+      drawText("PRESS Z", W / 2 - 14, GAME_H / 2 + 12, gameOverTimer % 30 < 15 ? COL_TEXT : skyColor());
+    }
+  }
+
+  if (stageClear) {
+    ctx.fillStyle = "rgba(0,0,0,0.6)";
+    ctx.fillRect(0, 0, W, GAME_H);
+
+    if (clearType === "GOOD") {
+      drawText("STAGE " + (stageNum + 1) + " CLEAR", W / 2 - 26, GAME_H / 2 - 12, COL_ITEM_ELEM);
+      drawText("ELEMENTS " + stats.elements, W / 2 - 20, GAME_H / 2 - 4, COL_TEXT);
+      drawText(String(Math.floor(score)).padStart(6, "0"), W / 2 - 12, GAME_H / 2 + 4, COL_TEXT);
+      drawText("NEXT STAGE", W / 2 - 20, GAME_H / 2 + 12, frameCount % 20 < 10 ? COL_ITEM_ELEM : COL_TEXT);
+      if (frameCount % 5 === 0) {
+        particles.push({
+          x: Math.random() * W, y: Math.random() * GAME_H,
+          vx: 0, vy: -0.2, life: 15, col: frameCount % 10 < 5 ? COL_ITEM_ELEM : COL_TEXT
+        });
+      }
+    } else {
+      drawText("BAD END", W / 2 - 14, GAME_H / 2 - 10, COL_GAMEOVER);
+      drawText("NEED " + ELEMENTS_NEEDED + " ELEM", W / 2 - 22, GAME_H / 2 - 2, COL_TEXT);
+      drawText("GOT " + stats.elements, W / 2 - 12, GAME_H / 2 + 6, COL_GAMEOVER);
+      drawText("RETRY", W / 2 - 10, GAME_H / 2 + 14, frameCount % 20 < 10 ? COL_TEXT : COL_GAMEOVER);
+    }
+  }
+
+  // Gamepad indicator
+  if (padConnected) {
+    ctx.fillStyle = "#00A800";
+    ctx.fillRect(W - 3, 1, 2, 2);
+  }
+}
+
+// ===== HUD =====
+function renderHUD() {
+  const hy = GAME_H;
+  ctx.fillStyle = COL_HUD_BG;
+  ctx.fillRect(0, hy, W, HUD_H);
+  ctx.fillStyle = "#383868";
+  ctx.fillRect(0, hy, W, 1);
+
+  const y0 = hy + 2;
+
+  // HP
+  for (let i = 0; i < stats.maxHp; i++) {
+    ctx.fillStyle = i < stats.hp ? COL_HP_FULL : COL_HP_EMPTY;
+    ctx.fillRect(1 + i * 3, y0, 2, 2);
+  }
+
+  // Level bar
+  ctx.fillStyle = "#002000";
+  ctx.fillRect(1, y0 + 3, 14, 2);
+  ctx.fillStyle = COL_LV_BAR;
+  ctx.fillRect(1, y0 + 3, Math.min(14, stats.level * 3), 2);
+  ctx.fillStyle = COL_TEXT;
+  ctx.fillRect(16, y0 + 3, 1, 2);
+  ctx.fillRect(16, y0 + 4, 2, 1);
+
+  // Stat dots
+  const statX = 22;
+  ctx.fillStyle = "#400000";
+  for (let i = 0; i < 4; i++) ctx.fillRect(statX + i * 2, y0, 1, 1);
+  ctx.fillStyle = COL_ITEM_POW;
+  for (let i = 0; i < stats.power; i++) ctx.fillRect(statX + i * 2, y0, 1, 1);
+
+  ctx.fillStyle = "#000040";
+  for (let i = 0; i < 4; i++) ctx.fillRect(statX + i * 2, y0 + 2, 1, 1);
+  ctx.fillStyle = COL_ITEM_SPD;
+  for (let i = 0; i < stats.speed; i++) ctx.fillRect(statX + i * 2, y0 + 2, 1, 1);
+
+  ctx.fillStyle = "#002000";
+  for (let i = 0; i < 3; i++) ctx.fillRect(statX + i * 2, y0 + 4, 1, 1);
+  ctx.fillStyle = COL_ITEM_JMP;
+  for (let i = 0; i < stats.jumpDur; i++) ctx.fillRect(statX + i * 2, y0 + 4, 1, 1);
+
+  // Elements
+  const elemX = 36;
+  for (let i = 0; i < ELEMENTS_NEEDED; i++) {
+    const filled = i < stats.elements;
+    ctx.fillStyle = filled ? COL_ITEM_ELEM : "#382800";
+    ctx.fillRect(elemX + i * 4, y0 + 1, 1, 1);
+    ctx.fillRect(elemX + i * 4 - 1, y0 + 2, 3, 1);
+    ctx.fillRect(elemX + i * 4, y0 + 3, 1, 1);
+    if (filled && frameCount % 20 < 10) {
+      ctx.fillStyle = COL_TEXT;
+      ctx.fillRect(elemX + i * 4, y0 + 2, 1, 1);
+    }
+  }
+  if (stats.elements > ELEMENTS_NEEDED) {
+    drawText("+" + (stats.elements - ELEMENTS_NEEDED), elemX + ELEMENTS_NEEDED * 4 + 1, y0, COL_ITEM_ELEM);
+  }
+
+  // Stage number + Score
+  drawText("S" + (stageNum + 1), W - 25, y0 - 1, "#8888A8");
+  drawText(String(Math.floor(score)).padStart(6, "0"), W - 25, y0 + 2, COL_TEXT);
+}
+
+// ===== Tiny pixel font (4x5) =====
+const FONT = {
+  "0": [0xe,0x11,0x11,0x11,0xe],
+  "1": [0x4,0xc,0x4,0x4,0xe],
+  "2": [0xe,0x1,0xe,0x10,0x1f],
+  "3": [0x1e,0x1,0xe,0x1,0x1e],
+  "4": [0x11,0x11,0xf,0x1,0x1],
+  "5": [0x1f,0x10,0x1e,0x1,0x1e],
+  "6": [0xe,0x10,0x1e,0x11,0xe],
+  "7": [0x1f,0x1,0x2,0x4,0x4],
+  "8": [0xe,0x11,0xe,0x11,0xe],
+  "9": [0xe,0x11,0xf,0x1,0xe],
+  "A": [0xe,0x11,0x1f,0x11,0x11],
+  "B": [0x1e,0x11,0x1e,0x11,0x1e],
+  "C": [0xf,0x10,0x10,0x10,0xf],
+  "D": [0x1e,0x11,0x11,0x11,0x1e],
+  "E": [0x1f,0x10,0x1e,0x10,0x1f],
+  "F": [0x1f,0x10,0x1e,0x10,0x10],
+  "G": [0xf,0x10,0x13,0x11,0xf],
+  "H": [0x11,0x11,0x1f,0x11,0x11],
+  "I": [0xe,0x4,0x4,0x4,0xe],
+  "J": [0x1,0x1,0x1,0x11,0xe],
+  "K": [0x11,0x12,0x1c,0x12,0x11],
+  "L": [0x10,0x10,0x10,0x10,0x1f],
+  "M": [0x11,0x1b,0x15,0x11,0x11],
+  "N": [0x11,0x19,0x15,0x13,0x11],
+  "O": [0xe,0x11,0x11,0x11,0xe],
+  "P": [0x1e,0x11,0x1e,0x10,0x10],
+  "Q": [0xe,0x11,0x11,0x15,0xe],
+  "R": [0x1e,0x11,0x1e,0x12,0x11],
+  "S": [0xf,0x10,0xe,0x1,0x1e],
+  "T": [0x1f,0x4,0x4,0x4,0x4],
+  "U": [0x11,0x11,0x11,0x11,0xe],
+  "V": [0x11,0x11,0x11,0xa,0x4],
+  "W": [0x11,0x11,0x15,0x15,0xa],
+  "X": [0x11,0xa,0x4,0xa,0x11],
+  "Y": [0x11,0xa,0x4,0x4,0x4],
+  "Z": [0x1f,0x2,0x4,0x8,0x1f],
+  " ": [0,0,0,0,0],
+  "-": [0,0,0xe,0,0],
+  "+": [0,0x4,0xe,0x4,0],
+  "!": [0x4,0x4,0x4,0,0x4],
+};
+
+function drawText(text, x, y, color) {
+  ctx.fillStyle = color;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i].toUpperCase();
+    const glyph = FONT[ch];
+    if (!glyph) continue;
+    for (let row = 0; row < 5; row++) {
+      for (let col = 0; col < 5; col++) {
+        if (glyph[row] & (1 << (4 - col))) {
+          ctx.fillRect(x + i * 4 + col, y + row, 1, 1);
+        }
+      }
+    }
+  }
+}
+
+// ===== Game Loop =====
+function loop() {
+  update();
+  render();
+  requestAnimationFrame(loop);
+}
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
